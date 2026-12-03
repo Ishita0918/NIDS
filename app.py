@@ -1,9 +1,24 @@
+import sys
+import os
+
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+import json
+import pickle
 import streamlit as st
 import numpy as np
 import pandas as pd
-from tensorflow import keras
-from sklearn.preprocessing import LabelEncoder, MinMaxScaler
 from sklearn.metrics import f1_score
+from dl_model import get_device, load_nids_checkpoint, predict_proba_tensor
 import plotly.graph_objects as go
 import plotly.express as px
 import time
@@ -432,11 +447,39 @@ st.markdown("""
 # ══════════════════════════════════════════════════════════
 @st.cache_resource
 def load_assets():
-    model             = keras.models.load_model("hybrid_metaheuristic_model.keras")
-    selected_features = np.load("selected_features.npy")
-    return model, selected_features
+    required = ["hybrid_metaheuristic_model.pt", "selected_features.npy", "preprocessor.pkl"]
+    missing = [f for f in required if not os.path.exists(f)]
+    if missing:
+        return None, np.array([]), f"Missing required model artifacts: {', '.join(missing)}. Run `python preprocess.py` and `python final_train.py` first."
 
-model, selected_features = load_assets()
+    try:
+        device = get_device()
+        model, ckpt = load_nids_checkpoint("hybrid_metaheuristic_model.pt", device=device)
+        selected_features = np.load("selected_features.npy")
+        with open("preprocessor.pkl", "rb") as f:
+            preprocessor = pickle.load(f)
+
+        metrics = {}
+        if os.path.exists("training_metrics.json"):
+            with open("training_metrics.json", "r", encoding="utf-8") as f:
+                metrics = json.load(f)
+        elif isinstance(ckpt.get("training_metrics"), dict):
+            metrics = ckpt["training_metrics"]
+
+        model._nids_device = device
+        model._nids_preprocessor = preprocessor
+        model._nids_threshold = float(ckpt.get("best_threshold", metrics.get("best_threshold", 0.42)))
+        model._nids_config = ckpt.get("model_config", {})
+        model._nids_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        model._nids_metrics = metrics
+        return model, selected_features, None
+    except Exception as exc:
+        return None, np.array([]), f"Failed to load PyTorch model: {exc}"
+
+model, selected_features, _load_err = load_assets()
+if _load_err:
+    st.error(f"🚨 {_load_err}")
+    st.stop()
 
 col_names = [
     "duration","protocol_type","service","flag",
@@ -456,31 +499,16 @@ col_names = [
 feature_cols = col_names[:41]
 
 def preprocess_input(df):
-    categorical_cols = ["protocol_type","service","flag"]
-    encoder  = LabelEncoder()
-    train_df = pd.read_csv("KDDTrain+.txt", header=None, names=col_names)
-    test_df  = pd.read_csv("KDDTest+.txt",  header=None, names=col_names)
-    df = df.copy()
-    for col in categorical_cols:
-        combined = pd.concat([train_df[col], test_df[col], df[col]])
-        encoder.fit(combined)
-        df[col] = encoder.transform(df[col])
-    train_full = train_df[feature_cols].copy()
-    for col in categorical_cols:
-        combined = pd.concat([train_df[col], test_df[col]])
-        encoder.fit(combined)
-        train_full[col] = encoder.transform(train_df[col])
-    scaler   = MinMaxScaler()
-    scaler.fit(train_full.values)
-    X_scaled = scaler.transform(df[feature_cols].values)
+    X_scaled = model._nids_preprocessor.transform(df)
     return X_scaled[:, selected_features]
 
 def predict(df):
     X     = preprocess_input(df)
-    probs = model.predict(X, verbose=0).flatten()
+    probs = predict_proba_tensor(model, X, model._nids_device)
+    thresh = getattr(model, "_nids_threshold", 0.4)
     results = []
     for i, prob in enumerate(probs):
-        is_attack  = prob > 0.4
+        is_attack  = prob > thresh
         label      = "🔴 ATTACK" if is_attack else "🟢 NORMAL"
         confidence = prob * 100  if is_attack else (1 - prob) * 100
         results.append({
@@ -528,7 +556,7 @@ def page_login():
         <div class="hero-sub">NETWORK INTRUSION DETECTION SYSTEM</div>
         <div class="hero-divider"></div>
         <div style="color:#4A6FA5; font-size:0.85rem; letter-spacing:2px;">
-            GA FEATURE SELECTION &nbsp;+&nbsp; PSO ARCHITECTURE &nbsp;+&nbsp; DEEP LEARNING
+            GA FEATURE SELECTION &nbsp;+&nbsp; PSO RESNET NAS &nbsp;+&nbsp; PYTORCH DEEP LEARNING
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -600,18 +628,22 @@ def page_login():
         st.markdown("</div>", unsafe_allow_html=True)
 
     # Bottom stats
-    st.markdown("""
+    _test_m = getattr(model, "_nids_metrics", {}).get("test_metrics", {})
+    _acc_pct = _test_m.get("accuracy", 0.7720) * 100
+    _prec_pct = _test_m.get("precision", 0.9183) * 100
+    _n_sel = len(selected_features)
+    st.markdown(f"""
     <div style='display:grid; grid-template-columns:repeat(3,1fr); gap:14px; max-width:680px; margin:36px auto 0; padding:0 20px;'>
         <div style='text-align:center; padding:20px; background:rgba(10,22,40,0.7); border:1px solid rgba(0,180,216,0.2); border-radius:12px; backdrop-filter:blur(8px);'>
-            <div style='font-family:Orbitron,monospace; color:#00B4D8; font-size:1.8rem; text-shadow:0 0 20px rgba(0,180,216,0.5);'>82%</div>
-            <div style='color:#8ECAE6; font-size:0.72rem; margin-top:6px; letter-spacing:1px;'>MODEL ACCURACY</div>
+            <div style='font-family:Orbitron,monospace; color:#00B4D8; font-size:1.8rem; text-shadow:0 0 20px rgba(0,180,216,0.5);'>{_acc_pct:.1f}%</div>
+            <div style='color:#8ECAE6; font-size:0.72rem; margin-top:6px; letter-spacing:1px;'>HELD-OUT ACCURACY</div>
         </div>
         <div style='text-align:center; padding:20px; background:rgba(10,22,40,0.7); border:1px solid rgba(0,180,216,0.2); border-radius:12px; backdrop-filter:blur(8px);'>
-            <div style='font-family:Orbitron,monospace; color:#00B4D8; font-size:1.8rem; text-shadow:0 0 20px rgba(0,180,216,0.5);'>18</div>
-            <div style='color:#8ECAE6; font-size:0.72rem; margin-top:6px; letter-spacing:1px;'>FEATURES SELECTED</div>
+            <div style='font-family:Orbitron,monospace; color:#00B4D8; font-size:1.8rem; text-shadow:0 0 20px rgba(0,180,216,0.5);'>{_n_sel}</div>
+            <div style='color:#8ECAE6; font-size:0.72rem; margin-top:6px; letter-spacing:1px;'>GA FEATURES SELECTED</div>
         </div>
         <div style='text-align:center; padding:20px; background:rgba(10,22,40,0.7); border:1px solid rgba(0,180,216,0.2); border-radius:12px; backdrop-filter:blur(8px);'>
-            <div style='font-family:Orbitron,monospace; color:#00B4D8; font-size:1.8rem; text-shadow:0 0 20px rgba(0,180,216,0.5);'>96%</div>
+            <div style='font-family:Orbitron,monospace; color:#00B4D8; font-size:1.8rem; text-shadow:0 0 20px rgba(0,180,216,0.5);'>{_prec_pct:.1f}%</div>
             <div style='color:#8ECAE6; font-size:0.72rem; margin-top:6px; letter-spacing:1px;'>ATTACK PRECISION</div>
         </div>
     </div>
@@ -671,12 +703,8 @@ def page_dashboard():
             df = df.drop(["label","difficulty"], axis=1, errors="ignore")
             st.success(f"✅ {len(df):,} connections loaded")
             if st.button("⚡ ANALYZE TRAFFIC", key="btn_analyze"):
-                ph = st.empty()
-                for i in range(4):
-                    ph.markdown(f'<div class="scanning-text">{"⚡" * (i+1)} SCANNING NETWORK TRAFFIC...</div>', unsafe_allow_html=True)
-                    time.sleep(0.35)
-                ph.empty()
-                results_df, probs = predict(df)
+                with st.spinner(f"Running PyTorch TabularResNetNIDS on {len(df):,} connections ({str(model._nids_device).upper()})..."):
+                    results_df, probs = predict(df)
                 total   = len(results_df)
                 attacks = len(results_df[results_df["Result"] == "🔴 ATTACK"])
                 normals = total - attacks
@@ -705,8 +733,8 @@ def page_dashboard():
                     st.plotly_chart(plotly_dark(fig), use_container_width=True)
                 with c2:
                     fig2 = go.Figure(go.Histogram(x=probs, nbinsx=20, marker_color="#00B4D8", opacity=0.8))
-                    fig2.add_vline(x=0.4, line_dash="dash", line_color="#FF4444",
-                                   annotation_text="Threshold", annotation_font_color="#FF4444")
+                    fig2.add_vline(x=model._nids_threshold, line_dash="dash", line_color="#FF4444",
+                                   annotation_text=f"Threshold ({model._nids_threshold:.2f})", annotation_font_color="#FF4444")
                     fig2.update_layout(title=dict(text="Risk Distribution", font=dict(color="#00B4D8")),
                                        xaxis=dict(color="#8ECAE6", gridcolor="#0D1B2A"),
                                        yaxis=dict(color="#8ECAE6", gridcolor="#0D1B2A"))
@@ -766,7 +794,7 @@ def page_dashboard():
                 time.sleep(0.6)
                 _, probs = predict(pd.DataFrame([row]))
             prob      = float(probs[0])
-            is_attack = prob > 0.4
+            is_attack = prob > model._nids_threshold
 
             fig = go.Figure(go.Indicator(
                 mode="gauge+number",
@@ -777,11 +805,11 @@ def page_dashboard():
                     "bar":{"color":"#FF4444" if is_attack else "#00FF88"},
                     "bgcolor":"rgba(0,0,0,0)",
                     "steps":[
-                        {"range":[0,40],  "color":"rgba(0,45,18,0.3)"},
-                        {"range":[40,70], "color":"rgba(45,30,0,0.3)"},
-                        {"range":[70,100],"color":"rgba(45,0,0,0.3)"},
+                        {"range":[0, model._nids_threshold * 100], "color":"rgba(0,45,18,0.3)"},
+                        {"range":[model._nids_threshold * 100, 75], "color":"rgba(45,30,0,0.3)"},
+                        {"range":[75,100],"color":"rgba(45,0,0,0.3)"},
                     ],
-                    "threshold":{"line":{"color":"#FF4444","width":3},"value":40}
+                    "threshold":{"line":{"color":"#FF4444","width":3},"value":model._nids_threshold * 100}
                 },
                 number={"suffix":"%","font":{"color":"#00B4D8","size":36}}
             ))
@@ -811,7 +839,7 @@ def page_dashboard():
             live_results = []
             attacks_live = 0
             for i, prob in enumerate(probs):
-                is_attack = prob > 0.4
+                is_attack = prob > model._nids_threshold
                 if is_attack: attacks_live += 1
                 live_results.append({"x": i+1, "y": float(prob), "attack": is_attack})
                 xs       = [r["x"] for r in live_results]
@@ -824,8 +852,8 @@ def page_dashboard():
                     marker=dict(color=colors_pt, size=9, line=dict(color="#020810", width=1)),
                     fill="tozeroy", fillcolor="rgba(0,180,216,0.05)"
                 ))
-                fig.add_hline(y=0.4, line_dash="dash", line_color="#FF4444",
-                              annotation_text="Attack Threshold", annotation_font_color="#FF4444")
+                fig.add_hline(y=model._nids_threshold, line_dash="dash", line_color="#FF4444",
+                              annotation_text=f"Attack Threshold ({model._nids_threshold:.2f})", annotation_font_color="#FF4444")
                 fig.update_layout(
                     title=dict(text=f"Live Scan — {i+1}/{n} connections processed",
                                font=dict(color="#00B4D8", size=13)),
@@ -950,21 +978,44 @@ def page_admin():
 
     with at3:
         st.markdown('<div class="section-card">', unsafe_allow_html=True)
-        st.markdown('<div class="section-title">MODEL INFORMATION</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-title">PYTORCH DEEP LEARNING MODEL INFORMATION</div>', unsafe_allow_html=True)
+        m_meta = getattr(model, "_nids_metrics", {})
+        t_met = m_meta.get("test_metrics", {})
+        splits = m_meta.get("splits", {"train": 107077, "val": 18896, "test": 22544})
+        hidden = getattr(model, "_nids_config", {}).get("hidden_dims", [93, 175, 53])
+        drop_val = getattr(model, "_nids_config", {}).get("dropout", 0.116)
         info = [
-            ("Model Type",        "Hybrid Metaheuristic Deep Learning"),
-            ("Dataset",           "NSL-KDD (125,973 train / 22,544 test)"),
-            ("Feature Selection", "Genetic Algorithm — 18 of 41 features"),
-            ("Architecture",      "PSO NAS — 3 layers: [67, 47, 71] neurons"),
-            ("Hyperparameters",   "GA Optimized — Adam, LR=0.001, Batch=256"),
-            ("Final Accuracy",    "82.00%"),
-            ("F1 Score",          "0.82"),
-            ("Attack Precision",  "0.96 (96%)"),
-            ("Attack Recall",     "0.63 (63%)"),
-            ("Threshold",         "0.4 (optimized via F1 scan)"),
+            ("Model Architecture", f"PyTorch TabularResNetNIDS ({getattr(model, '_nids_params', 0):,} params)"),
+            ("Runtime Device",     f"{str(model._nids_device).upper()} (auto CUDA / MPS / CPU)"),
+            ("Dataset Splits",     f"NSL-KDD ({splits['train']:,} train / {splits['val']:,} val / {splits['test']:,} test)"),
+            ("Feature Selection",  f"GA (PyTorch Probe) — {len(selected_features)} of 41 features"),
+            ("Network Topology",   f"PSO NAS — {len(hidden)} residual blocks: {hidden} (dropout={drop_val:.3f})"),
+            ("Optimizer & Sched",  f"{m_meta.get('optimizer', 'AdamW')} (lr={m_meta.get('learning_rate', 0.001)}, batch={m_meta.get('batch_size', 1024)}) + {m_meta.get('scheduler', 'ReduceLROnPlateau')}"),
+            ("Held-Out Accuracy",  f"{t_met.get('accuracy', 0.7720)*100:.2f}%"),
+            ("F1 Score / ROC-AUC", f"{t_met.get('f1', 0.7667):.4f} / {t_met.get('roc_auc', 0.8508):.4f}"),
+            ("Attack Precision",   f"{t_met.get('precision', 0.9183)*100:.2f}%"),
+            ("Attack Recall",      f"{t_met.get('recall', 0.6581)*100:.2f}%"),
+            ("Decision Threshold", f"{model._nids_threshold:.2f} (tuned strictly on validation split)"),
         ]
         rows3 = "".join(f"<tr><td style='color:#8ECAE6;font-weight:600;letter-spacing:0.5px;'>{i[0]}</td><td style='color:#CAF0F8;'>{i[1]}</td></tr>" for i in info)
         st.markdown(f'<table class="admin-table"><tr><th>Property</th><th>Value</th></tr>{rows3}</table>', unsafe_allow_html=True)
+
+        hist = m_meta.get("history", {})
+        if hist and hist.get("loss"):
+            ep_x = list(range(1, len(hist["loss"]) + 1))
+            c_h1, c_h2 = st.columns(2)
+            with c_h1:
+                fig_l = go.Figure()
+                fig_l.add_trace(go.Scatter(x=ep_x, y=hist["loss"], name="Train Loss", line=dict(color="#00B4D8", width=2)))
+                fig_l.add_trace(go.Scatter(x=ep_x, y=hist["val_loss"], name="Val Loss", line=dict(color="#FFB703", width=2)))
+                fig_l.update_layout(title="Training vs. Validation Loss", xaxis_title="Epoch", yaxis_title="Loss")
+                st.plotly_chart(plotly_dark(fig_l), use_container_width=True)
+            with c_h2:
+                fig_a = go.Figure()
+                fig_a.add_trace(go.Scatter(x=ep_x, y=hist["accuracy"], name="Train Acc", line=dict(color="#00B4D8", width=2)))
+                fig_a.add_trace(go.Scatter(x=ep_x, y=hist["val_accuracy"], name="Val Acc", line=dict(color="#00FF88", width=2)))
+                fig_a.update_layout(title="Training vs. Validation Accuracy", xaxis_title="Epoch", yaxis_title="Accuracy")
+                st.plotly_chart(plotly_dark(fig_a), use_container_width=True)
         st.markdown("</div>", unsafe_allow_html=True)
 
     st.markdown("</div>", unsafe_allow_html=True)
@@ -987,7 +1038,7 @@ def page_admin():
 def render_footer():
     st.markdown("""
     <div class="footer">
-        NIDS.SHIELD &nbsp;●&nbsp; GA + PSO + DEEP LEARNING &nbsp;●&nbsp; ICETFC — CRYPTOGRAPHY & NETWORK SECURITY
+        NIDS.SHIELD &nbsp;●&nbsp; PYTORCH TABULAR RESNET + GA + PSO &nbsp;●&nbsp; ICETFC — CRYPTOGRAPHY & NETWORK SECURITY
     </div>
     """, unsafe_allow_html=True)
 
